@@ -1,0 +1,220 @@
+Here's a comprehensive guide to building a local RAG agent that reads PDFs and DOCX files, connects to Ollama, and works on **airgapped (offline) PCs**.
+
+---
+
+## 🏗️ Architecture Overview
+
+```
+PDFs / DOCX
+    ↓ (parse + chunk)
+Embeddings (local model via Ollama)
+    ↓ (store)
+ChromaDB / Qdrant (local vector DB)
+    ↓ (retrieve relevant chunks)
+Ollama LLM (local inference) ← Claude Code (optional, local)
+    ↓
+Answer
+```
+
+---
+
+## ✅ Step 1 — Pre-download everything (before airgap)
+
+Since there's no internet on the target machine, download these **on a connected machine** first and transfer via USB/intranet:
+
+**Models to pull with Ollama:**
+```bash
+ollama pull llama3.2        # or mistral, qwen3:8b, etc.
+ollama pull nomic-embed-text  # embedding model
+```
+
+**Python packages (wheel files for offline install):**
+```bash
+pip download -r requirements.txt -d ./wheels/
+# Transfer ./wheels/ folder to the airgapped machine
+# Install offline:
+pip install --no-index --find-links=./wheels/ -r requirements.txt
+```
+
+---
+
+## ✅ Step 2 — Project structure
+
+```
+rag_agent/
+├── docs/               ← drop your PDFs and DOCX here
+├── vectorstore/        ← ChromaDB persists here
+├── ingest.py           ← parse + embed documents
+├── agent.py            ← RAG query loop
+└── requirements.txt
+```
+
+**`requirements.txt`:**
+```
+langchain
+langchain-community
+langchain-ollama
+chromadb
+pypdf
+python-docx
+sentence-transformers
+```
+
+---
+
+## ✅ Step 3 — Document ingestion (`ingest.py`)
+
+Embedding chunks using `nomic-embed-text` via Ollama and storing them in ChromaDB gives you a fully local vector pipeline.
+
+```python
+from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_ollama import OllamaEmbeddings
+from langchain_community.vectorstores import Chroma
+import os, glob
+
+# --- Load all PDFs and DOCX from ./docs ---
+docs = []
+for path in glob.glob("docs/**/*", recursive=True):
+    if path.endswith(".pdf"):
+        docs.extend(PyPDFLoader(path).load())
+    elif path.endswith(".docx"):
+        docs.extend(Docx2txtLoader(path).load())
+
+# --- Chunk ---
+splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=150)
+chunks = splitter.split_documents(docs)
+
+# --- Embed locally via Ollama ---
+embeddings = OllamaEmbeddings(
+    model="nomic-embed-text",
+    base_url="http://localhost:11434"   # Ollama local endpoint
+)
+
+# --- Store in ChromaDB (persisted to disk) ---
+vectordb = Chroma.from_documents(
+    documents=chunks,
+    embedding=embeddings,
+    persist_directory="./vectorstore"
+)
+vectordb.persist()
+print(f"✅ Ingested {len(chunks)} chunks from {len(docs)} pages.")
+```
+
+---
+
+## ✅ Step 4 — RAG Query Agent (`agent.py`)
+
+A critical parameter when initializing ChatOllama for RAG is `num_ctx` — Ollama's default context window (often 2048–4096 tokens) may be too small to fit retrieved chunks plus your query, so setting it to 8192 or higher is often necessary.
+
+```python
+from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain.chains import RetrievalQA
+from langchain.prompts import PromptTemplate
+
+# --- Load existing vector store ---
+embeddings = OllamaEmbeddings(
+    model="nomic-embed-text",
+    base_url="http://localhost:11434"
+)
+vectordb = Chroma(
+    persist_directory="./vectorstore",
+    embedding_function=embeddings
+)
+retriever = vectordb.as_retriever(search_kwargs={"k": 5})
+
+# --- Connect to Ollama LLM (local) ---
+llm = ChatOllama(
+    model="llama3.2",            # or qwen3:8b, mistral, etc.
+    base_url="http://localhost:11434",
+    num_ctx=8192,                # larger context for RAG
+    temperature=0
+)
+
+# --- Prompt template ---
+prompt = PromptTemplate(
+    input_variables=["context", "question"],
+    template="""You are a helpful assistant. Use ONLY the context below to answer.
+If the answer isn't in the context, say "I don't know."
+
+Context:
+{context}
+
+Question: {question}
+Answer:"""
+)
+
+# --- Build RAG chain ---
+qa_chain = RetrievalQA.from_chain_type(
+    llm=llm,
+    retriever=retriever,
+    chain_type="stuff",
+    chain_type_kwargs={"prompt": prompt},
+    return_source_documents=True
+)
+
+# --- Interactive loop ---
+print("🤖 Local RAG Agent ready. Type 'quit' to exit.\n")
+while True:
+    query = input("You: ").strip()
+    if query.lower() in ("quit", "exit"):
+        break
+    result = qa_chain.invoke({"query": query})
+    print(f"\nAssistant: {result['result']}")
+    sources = set(d.metadata.get("source", "unknown") for d in result["source_documents"])
+    print(f"📄 Sources: {', '.join(sources)}\n")
+```
+
+---
+
+## ✅ Step 5 — Connecting Claude Code locally
+
+Claude Code runs as a CLI and **can be pointed at any OpenAI-compatible endpoint** — including Ollama.
+
+```bash
+# Ollama exposes an OpenAI-compatible API at:
+# http://localhost:11434/v1
+
+# Tell Claude Code to use your local Ollama endpoint:
+export ANTHROPIC_BASE_URL=http://localhost:11434/v1
+export ANTHROPIC_API_KEY=ollama   # dummy key (Ollama ignores it)
+claude --model llama3.2
+```
+
+For full Claude Code (with real Claude models) on an airgapped PC, you'd need an **internal proxy** that routes to Anthropic's API through an allowed gateway on your network.
+
+---
+
+## ✅ Step 6 — Run it
+
+```bash
+# Terminal 1: Start Ollama
+ollama serve
+
+# Terminal 2: Ingest your docs (run once, or when docs change)
+python ingest.py
+
+# Terminal 3: Query your agent
+python agent.py
+```
+
+---
+
+## 🔒 Airgap Checklist
+
+| Item | What to pre-download |
+|------|---------------------|
+| Ollama binary | From `ollama.com/download` |
+| LLM model weights | `ollama pull llama3.2` (saves to `~/.ollama/models`) |
+| Embedding model | `ollama pull nomic-embed-text` |
+| Python wheels | `pip download -r requirements.txt -d wheels/` |
+| HuggingFace models | Set `HF_HUB_OFFLINE=1` and pre-cache in `~/.cache/huggingface` |
+
+---
+
+## 🚀 Recommended stack for production airgapped use
+
+**AnythingLLM** is a strong no-code alternative — it's an all-in-one desktop app that bundles local/remote LLM chat, RAG, and agent workflows, supports PDF/DOCX/Markdown/CSV ingestion, and pairs natively with Ollama as the backend. Good if you want a GUI without writing code.
+
+For code-first setups, the **LangChain + ChromaDB + Ollama** stack above is the most battle-tested approach for 2025.

@@ -1,0 +1,8 @@
+# Claude Code brain
+export ANTHROPIC_BASE_URL=http://localhost:11434/v1
+export ANTHROPIC_API_KEY=ollama
+claude --model qwen3-coder:30b-a3b
+
+# RAG — MCP server uses:
+EMBED_MODEL = qwen3:embedding      # 1GB
+QUERY_MODEL = qwen3.5:4b           # 3GB

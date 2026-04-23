@@ -1,0 +1,410 @@
+Here's the full upgraded project using **Qwen3 8B as both the chat AND embedding model** with **multi-query retrieval** for much better accuracy.
+
+---
+
+### Project Structure
+
+```
+rag_agent/
+├── docs/              ← PDFs and DOCX files here
+├── vectorstore/       ← ChromaDB (auto-created)
+├── ingest.py          ← parse, chunk, embed
+├── agent.py           ← multi-query RAG chat loop
+├── requirements.txt
+└── README.md
+```
+
+---
+
+### `requirements.txt`
+
+```
+langchain
+langchain-community
+langchain-ollama
+chromadb
+pypdf
+python-docx
+colorama
+```
+
+**On connected PC — download wheels:**
+```bash
+pip download -r requirements.txt -d ./wheels/
+```
+
+**On airgapped PC — install offline:**
+```bash
+pip install --no-index --find-links=./wheels/ -r requirements.txt
+```
+
+**Pull models on connected PC then copy `~/.ollama/models` folder:**
+```bash
+ollama pull qwen3:8b           # chat + reasoning
+ollama pull qwen3:embedding    # embedding model
+```
+
+---
+
+### `ingest.py`
+
+```python
+import os, glob
+from colorama import Fore, Style, init
+from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_ollama import OllamaEmbeddings
+from langchain_community.vectorstores import Chroma
+
+init(autoreset=True)
+
+# ── Config ────────────────────────────────────────────
+DOCS_DIR    = "./docs"
+VECTOR_DIR  = "./vectorstore"
+OLLAMA_URL  = "http://localhost:11434"
+EMBED_MODEL = "qwen3:embedding"   # Qwen3 native embedding model
+CHUNK_SIZE  = 800
+CHUNK_OVER  = 150
+# ──────────────────────────────────────────────────────
+
+def load_documents():
+    docs = []
+    paths = glob.glob(f"{DOCS_DIR}/**/*", recursive=True)
+
+    if not paths:
+        return docs
+
+    for path in paths:
+        try:
+            if path.endswith(".pdf"):
+                loaded = PyPDFLoader(path).load()
+                docs.extend(loaded)
+                print(Fore.BLUE + f"  📄 PDF  : {os.path.basename(path)} ({len(loaded)} pages)")
+            elif path.endswith(".docx"):
+                loaded = Docx2txtLoader(path).load()
+                docs.extend(loaded)
+                print(Fore.BLUE + f"  📝 DOCX : {os.path.basename(path)} ({len(loaded)} sections)")
+        except Exception as e:
+            print(Fore.RED + f"  ⚠️  Skipped {path}: {e}")
+
+    return docs
+
+
+def main():
+    print(Fore.CYAN + "\n📥 RAG Ingest Pipeline")
+    print(Fore.CYAN + f"   Embedding model : {EMBED_MODEL}")
+    print(Fore.CYAN + f"   Chunk size      : {CHUNK_SIZE} | Overlap: {CHUNK_OVER}\n")
+
+    # ── 1. Load ───────────────────────────────────────
+    print(Fore.YELLOW + "🔍 Scanning docs/ ...")
+    docs = load_documents()
+
+    if not docs:
+        print(Fore.RED + "\n❌ No documents found in ./docs")
+        print(Fore.RED + "   Add PDF or DOCX files then run again.")
+        return
+
+    print(Fore.GREEN + f"\n   ✅ Loaded {len(docs)} pages total\n")
+
+    # ── 2. Chunk ──────────────────────────────────────
+    print(Fore.YELLOW + "✂️  Chunking documents...")
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVER,
+        separators=["\n\n", "\n", ".", " ", ""]
+    )
+    chunks = splitter.split_documents(docs)
+    print(Fore.GREEN + f"   ✅ {len(chunks)} chunks created\n")
+
+    # ── 3. Embed ──────────────────────────────────────
+    print(Fore.YELLOW + f"🧠 Embedding with '{EMBED_MODEL}' (this may take a few minutes)...")
+    embeddings = OllamaEmbeddings(
+        model=EMBED_MODEL,
+        base_url=OLLAMA_URL
+    )
+
+    # ── 4. Store ──────────────────────────────────────
+    print(Fore.YELLOW + f"💾 Storing in ChromaDB at {VECTOR_DIR} ...")
+    db = Chroma.from_documents(
+        documents=chunks,
+        embedding=embeddings,
+        persist_directory=VECTOR_DIR,
+        collection_metadata={"hnsw:space": "cosine"}
+    )
+    db.persist()
+
+    print(Fore.GREEN + f"\n✅ Ingest complete!")
+    print(Fore.GREEN + f"   {len(chunks)} chunks | {len(docs)} pages | stored in {VECTOR_DIR}\n")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+### `agent.py`
+
+```python
+import os
+from colorama import Fore, Style, init
+from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain.retrievers.multi_query import MultiQueryRetriever
+from langchain.prompts import PromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+
+init(autoreset=True)
+
+# ── Config ────────────────────────────────────────────
+VECTOR_DIR  = "./vectorstore"
+OLLAMA_URL  = "http://localhost:11434"
+EMBED_MODEL = "qwen3:embedding"
+CHAT_MODEL  = "qwen3:8b"
+NUM_CTX     = 16384   # Qwen3 supports large context
+TEMPERATURE = 0
+TOP_K       = 5       # chunks per sub-query
+# ──────────────────────────────────────────────────────
+
+RAG_PROMPT = PromptTemplate(
+    input_variables=["context", "question"],
+    template="""You are a precise document assistant.
+Answer ONLY using the context provided below.
+If the answer is not found in the context, say exactly:
+"I don't know based on the provided documents."
+
+Do not make up information. Be concise and accurate.
+
+Context:
+{context}
+
+Question: {question}
+
+Answer:"""
+)
+
+# Multi-query generation prompt —
+# Qwen3 will rewrite the user question into 3 variants
+# to retrieve more diverse and relevant chunks
+MULTI_QUERY_PROMPT = PromptTemplate(
+    input_variables=["question"],
+    template="""You are an AI assistant helping improve document retrieval.
+Generate 3 different versions of the question below to retrieve
+relevant documents from a vector database.
+
+Write one question per line. No numbering, no bullets, no extra text.
+
+Original question: {question}
+
+3 alternative versions:"""
+)
+
+
+def format_docs(docs):
+    """Format retrieved chunks with source labels."""
+    seen = set()
+    parts = []
+    for d in docs:
+        source = os.path.basename(d.metadata.get("source", "unknown"))
+        page   = d.metadata.get("page", "")
+        label  = source + (f" — page {int(page)+1}" if page != "" else "")
+        key    = f"{label}:{d.page_content[:50]}"
+        if key not in seen:
+            seen.add(key)
+            parts.append(f"[{label}]\n{d.page_content}")
+    return "\n\n---\n\n".join(parts)
+
+
+def get_sources(docs):
+    """Return unique source labels from a list of docs."""
+    seen, sources = set(), []
+    for d in docs:
+        source = os.path.basename(d.metadata.get("source", "unknown"))
+        page   = d.metadata.get("page", "")
+        label  = source + (f" — page {int(page)+1}" if page != "" else "")
+        if label not in seen:
+            seen.add(label)
+            sources.append(label)
+    return sources
+
+
+def build_chain():
+    # ── Embeddings ────────────────────────────────────
+    embeddings = OllamaEmbeddings(
+        model=EMBED_MODEL,
+        base_url=OLLAMA_URL
+    )
+
+    # ── Vector store ──────────────────────────────────
+    db = Chroma(
+        persist_directory=VECTOR_DIR,
+        embedding_function=embeddings
+    )
+
+    # ── LLM ───────────────────────────────────────────
+    llm = ChatOllama(
+        model=CHAT_MODEL,
+        base_url=OLLAMA_URL,
+        num_ctx=NUM_CTX,
+        temperature=TEMPERATURE
+    )
+
+    # ── Multi-query retriever ─────────────────────────
+    # Generates 3 query variants → retrieves chunks for each
+    # → deduplicates → returns richer context
+    base_retriever = db.as_retriever(search_kwargs={"k": TOP_K})
+    retriever = MultiQueryRetriever.from_llm(
+        retriever=base_retriever,
+        llm=llm,
+        prompt=MULTI_QUERY_PROMPT
+    )
+
+    # ── RAG chain ─────────────────────────────────────
+    chain = (
+        {
+            "context":  retriever | format_docs,
+            "question": RunnablePassthrough()
+        }
+        | RAG_PROMPT
+        | llm
+        | StrOutputParser()
+    )
+
+    return chain, retriever
+
+
+def show_banner():
+    print(Fore.CYAN + """
+╔══════════════════════════════════════════╗
+║     🤖  Local RAG Agent  (Offline)       ║
+║     Model : qwen3:8b                     ║
+║     Embed : qwen3:embedding              ║
+║     Mode  : Multi-Query Retrieval        ║
+╚══════════════════════════════════════════╝
+Commands:
+  help          → show commands
+  sources <q>   → show matching doc chunks
+  clear         → clear screen
+  quit          → exit
+""")
+
+
+def main():
+    show_banner()
+
+    if not os.path.exists(VECTOR_DIR):
+        print(Fore.RED + "❌ No vectorstore found.")
+        print(Fore.RED + "   Run:  python ingest.py  first.\n")
+        return
+
+    print(Fore.YELLOW + "⏳ Loading models and vector store...")
+    try:
+        chain, retriever = build_chain()
+    except Exception as e:
+        print(Fore.RED + f"\n❌ Could not connect to Ollama: {e}")
+        print(Fore.RED + "   Make sure 'ollama serve' is running.\n")
+        return
+
+    print(Fore.GREEN + "✅ Ready! Ask anything about your documents.\n")
+
+    while True:
+        try:
+            user_input = input(Fore.WHITE + Style.BRIGHT + "You: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print(Fore.CYAN + "\n\n👋 Bye!")
+            break
+
+        if not user_input:
+            continue
+
+        # ── Commands ──────────────────────────────────
+        if user_input.lower() in ("quit", "exit", "q"):
+            print(Fore.CYAN + "👋 Bye!")
+            break
+
+        if user_input.lower() == "clear":
+            os.system("cls" if os.name == "nt" else "clear")
+            show_banner()
+            continue
+
+        if user_input.lower() == "help":
+            print(Fore.CYAN + """
+  help          → show this
+  sources <q>   → show which chunks match a query
+  clear         → clear screen
+  quit          → exit
+""")
+            continue
+
+        if user_input.lower().startswith("sources "):
+            query = user_input[8:].strip()
+            print(Fore.YELLOW + "\n🔍 Fetching matching sources...\n")
+            try:
+                docs = retriever.invoke(query)
+                srcs = get_sources(docs)
+                print(Fore.MAGENTA + f"📄 {len(docs)} chunks matched across {len(srcs)} sources:")
+                for s in srcs:
+                    print(Fore.MAGENTA + f"   • {s}")
+                print()
+            except Exception as e:
+                print(Fore.RED + f"❌ Error: {e}\n")
+            continue
+
+        # ── RAG Query ─────────────────────────────────
+        print(Fore.YELLOW + "\n🔍 Generating query variants + searching docs...\n")
+        try:
+            answer = chain.invoke(user_input)
+
+            print(Fore.GREEN + "Assistant: " + Style.RESET_ALL + answer + "\n")
+
+            # Show sources used
+            docs = retriever.invoke(user_input)
+            srcs = get_sources(docs)
+            print(Fore.MAGENTA + "📄 Sources used:")
+            for s in srcs:
+                print(Fore.MAGENTA + f"   • {s}")
+            print()
+
+        except Exception as e:
+            print(Fore.RED + f"❌ Error: {e}\n")
+            print(Fore.RED + "   Check Ollama is running: ollama serve\n")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+### Run order
+
+```bash
+# 1 — Start Ollama
+ollama serve
+
+# 2 — Drop your files into docs/ then ingest
+python ingest.py
+
+# 3 — Chat
+python agent.py
+```
+
+---
+
+### How multi-query works
+
+```
+Your question: "what are the security requirements?"
+        ↓
+Qwen3 rewrites it into 3 variants:
+  1. "what security policies are defined?"
+  2. "list all security rules and standards"
+  3. "what are the compliance requirements?"
+        ↓
+ChromaDB searched 3 times → results merged + deduplicated
+        ↓
+Much richer context → better answer
+```
+
+This gives you significantly better recall than single-query RAG, especially for technical or vague questions.

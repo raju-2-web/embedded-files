@@ -1,0 +1,262 @@
+Got it! You're running **Claude Code pointed at Ollama** — fully offline. So everything is local:
+
+```
+Claude Code CLI  →  Ollama (qwen3:8b)   ← no Anthropic API at all
+                      ↑
+              RAG MCP Server
+                      ↑
+                 ChromaDB (local)
+                      ↑
+          qwen3:embedding (Ollama)
+```
+
+---
+
+## Step 1 — Point Claude Code at Ollama
+
+Claude Code supports custom base URLs via environment variables:
+
+```bash
+# Linux/Mac — add to ~/.bashrc or ~/.zshrc
+export ANTHROPIC_BASE_URL=http://localhost:11434/v1
+export ANTHROPIC_API_KEY=ollama          # dummy key, Ollama ignores it
+
+# Windows — PowerShell
+$env:ANTHROPIC_BASE_URL="http://localhost:11434/v1"
+$env:ANTHROPIC_API_KEY="ollama"
+
+# Then launch Claude Code
+claude --model qwen3:8b
+```
+
+---
+
+## Step 2 — Updated `.claude.json`
+
+```json
+{
+  "mcpServers": {
+    "rag-docs": {
+      "command": "python",
+      "args": ["/full/path/to/rag_agent/rag_mcp_server.py"],
+      "env": {
+        "OLLAMA_URL": "http://localhost:11434",
+        "EMBED_MODEL": "qwen3:embedding",
+        "QUERY_MODEL": "qwen3:8b"
+      }
+    }
+  }
+}
+```
+
+---
+
+## Step 3 — Updated `rag_mcp_server.py`
+
+Only one change from before — reads config from env vars so `.claude.json` controls everything:
+
+```python
+import asyncio
+import os
+from colorama import Fore, init
+
+import mcp.server.stdio
+import mcp.types as types
+from mcp.server import Server
+
+from langchain_ollama import OllamaEmbeddings, ChatOllama
+from langchain_community.vectorstores import Chroma
+from langchain.retrievers.multi_query import MultiQueryRetriever
+from langchain.prompts import PromptTemplate
+
+init(autoreset=True)
+
+# ── Config from env (set in .claude.json) ─────────────
+VECTOR_DIR  = os.getenv("VECTOR_DIR",  "./vectorstore")
+OLLAMA_URL  = os.getenv("OLLAMA_URL",  "http://localhost:11434")
+EMBED_MODEL = os.getenv("EMBED_MODEL", "qwen3:embedding")
+QUERY_MODEL = os.getenv("QUERY_MODEL", "qwen3:8b")
+TOP_K       = int(os.getenv("TOP_K",  "6"))
+# ──────────────────────────────────────────────────────
+
+MULTI_QUERY_PROMPT = PromptTemplate(
+    input_variables=["question"],
+    template="""Generate 3 different search queries to find relevant
+document chunks in a vector database for this question.
+One query per line. No numbering or bullets.
+
+Question: {question}
+
+3 search queries:"""
+)
+
+app = Server("rag-docs")
+
+print(Fore.YELLOW + f"⏳ Starting RAG MCP Server...", flush=True)
+print(Fore.YELLOW + f"   Ollama  : {OLLAMA_URL}", flush=True)
+print(Fore.YELLOW + f"   Embed   : {EMBED_MODEL}", flush=True)
+print(Fore.YELLOW + f"   Rewrite : {QUERY_MODEL}", flush=True)
+
+embeddings = OllamaEmbeddings(
+    model=EMBED_MODEL,
+    base_url=OLLAMA_URL
+)
+db = Chroma(
+    persist_directory=VECTOR_DIR,
+    embedding_function=embeddings
+)
+
+# Used ONLY for multi-query rewriting, not for answering
+query_llm = ChatOllama(
+    model=QUERY_MODEL,
+    base_url=OLLAMA_URL,
+    num_ctx=4096,
+    temperature=0
+)
+
+base_retriever = db.as_retriever(search_kwargs={"k": TOP_K})
+retriever = MultiQueryRetriever.from_llm(
+    retriever=base_retriever,
+    llm=query_llm,
+    prompt=MULTI_QUERY_PROMPT
+)
+
+print(Fore.GREEN + "✅ RAG MCP Server ready", flush=True)
+
+
+def format_chunks(docs) -> str:
+    seen, parts = set(), []
+    for d in docs:
+        source = os.path.basename(d.metadata.get("source", "unknown"))
+        page   = d.metadata.get("page", "")
+        label  = source + (f" — page {int(page)+1}" if page != "" else "")
+        key    = f"{label}:{d.page_content[:60]}"
+        if key not in seen:
+            seen.add(key)
+            parts.append(f"### [{label}]\n{d.page_content}")
+
+    header = f"Retrieved {len(parts)} chunks:\n\n"
+    return header + "\n\n---\n\n".join(parts)
+
+
+@app.list_tools()
+async def list_tools() -> list[types.Tool]:
+    return [
+        types.Tool(
+            name="search_docs",
+            description=(
+                "Search local PDF and DOCX documents using RAG. "
+                "Always call this when the user asks about their documents, "
+                "files, policies, specs, or any stored knowledge."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The question or topic to search for in documents"
+                    }
+                },
+                "required": ["query"]
+            }
+        ),
+        types.Tool(
+            name="list_sources",
+            description="List all documents currently indexed and available to search.",
+            inputSchema={
+                "type": "object",
+                "properties": {}
+            }
+        )
+    ]
+
+
+@app.call_tool()
+async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+
+    if name == "search_docs":
+        query = arguments.get("query", "").strip()
+        if not query:
+            return [types.TextContent(type="text", text="No query provided.")]
+        try:
+            docs = retriever.invoke(query)
+            if not docs:
+                return [types.TextContent(
+                    type="text",
+                    text="No relevant content found in documents for that query."
+                )]
+            return [types.TextContent(type="text", text=format_chunks(docs))]
+        except Exception as e:
+            return [types.TextContent(type="text", text=f"RAG error: {e}")]
+
+    if name == "list_sources":
+        try:
+            collection = db._collection.get(include=["metadatas"])
+            sources = set(
+                os.path.basename(m.get("source", "unknown"))
+                for m in collection["metadatas"]
+            )
+            if not sources:
+                return [types.TextContent(type="text", text="No documents indexed yet. Run ingest.py first.")]
+            listing = "\n".join(f"  • {s}" for s in sorted(sources))
+            return [types.TextContent(
+                type="text",
+                text=f"Indexed documents ({len(sources)}):\n{listing}"
+            )]
+        except Exception as e:
+            return [types.TextContent(type="text", text=f"Error: {e}")]
+
+    return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+
+
+if __name__ == "__main__":
+    asyncio.run(mcp.server.stdio.run(app))
+```
+
+---
+
+## Step 4 — Full run order
+
+```bash
+# 1 — Start Ollama (keep running always)
+ollama serve
+
+# 2 — Ingest your docs (once, or when docs change)
+python ingest.py
+
+# 3 — Launch Claude Code pointed at Ollama
+export ANTHROPIC_BASE_URL=http://localhost:11434/v1
+export ANTHROPIC_API_KEY=ollama
+claude --model qwen3:8b
+```
+
+Claude Code will **auto-start** `rag_mcp_server.py` as a subprocess — you don't launch it manually.
+
+---
+
+## How it flows inside Claude Code
+
+```
+You:  "what does my security policy doc say about passwords?"
+
+Claude Code
+  → calls search_docs("password policy requirements")
+  → RAG MCP Server queries ChromaDB via qwen3:embedding
+  → returns top 6 chunks
+  → Claude Code (qwen3:8b via Ollama) reads chunks + answers
+
+All local. Zero internet. ✅
+```
+
+---
+
+## Everything at a glance
+
+| Component | Model | Where |
+|-----------|-------|-------|
+| Chat & reasoning | `qwen3:8b` | Ollama local |
+| Query rewriting | `qwen3:8b` | Ollama local |
+| Embedding | `qwen3:embedding` | Ollama local |
+| Vector store | ChromaDB | Local disk |
+| Interface | Claude Code CLI | Local |
+| Internet needed | ❌ None | Fully airgapped |

@@ -1,0 +1,298 @@
+Here's the complete **100% offline** RAG agent using `qwen2.5-coder` via Ollama:
+
+---
+
+### Project Structure
+
+```
+rag_agent/
+├── docs/          ← drop PDFs and DOCX here
+├── vectorstore/   ← auto-created by ingest.py
+├── ingest.py
+├── agent.py
+└── requirements.txt
+```
+
+---
+
+### `requirements.txt`
+
+```
+langchain
+langchain-community
+langchain-ollama
+chromadb
+pypdf
+python-docx
+colorama
+```
+
+**Pre-download wheels on connected PC:**
+```bash
+pip download -r requirements.txt -d ./wheels/
+
+# On airgapped PC:
+pip install --no-index --find-links=./wheels/ -r requirements.txt
+```
+
+---
+
+### `ingest.py`
+
+```python
+import os, glob
+from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_ollama import OllamaEmbeddings
+from langchain_community.vectorstores import Chroma
+
+DOCS_DIR      = "./docs"
+VECTOR_DIR    = "./vectorstore"
+OLLAMA_URL    = "http://localhost:11434"
+EMBED_MODEL   = "nomic-embed-text"
+
+def load_documents():
+    docs = []
+    for path in glob.glob(f"{DOCS_DIR}/**/*", recursive=True):
+        try:
+            if path.endswith(".pdf"):
+                loaded = PyPDFLoader(path).load()
+                docs.extend(loaded)
+                print(f"  📄 PDF:  {path} ({len(loaded)} pages)")
+            elif path.endswith(".docx"):
+                loaded = Docx2txtLoader(path).load()
+                docs.extend(loaded)
+                print(f"  📝 DOCX: {path} ({len(loaded)} pages)")
+        except Exception as e:
+            print(f"  ⚠️  Skipped {path}: {e}")
+    return docs
+
+def main():
+    print("\n🔍 Scanning docs/ folder...")
+    docs = load_documents()
+
+    if not docs:
+        print("❌ No documents found in ./docs — add PDFs or DOCX files first.")
+        return
+
+    print(f"\n✂️  Chunking {len(docs)} pages...")
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=800,
+        chunk_overlap=150
+    )
+    chunks = splitter.split_documents(docs)
+    print(f"   → {len(chunks)} chunks created")
+
+    print(f"\n🧠 Embedding with '{EMBED_MODEL}' via Ollama...")
+    embeddings = OllamaEmbeddings(
+        model=EMBED_MODEL,
+        base_url=OLLAMA_URL
+    )
+
+    print(f"💾 Saving to ChromaDB at {VECTOR_DIR}...")
+    db = Chroma.from_documents(
+        documents=chunks,
+        embedding=embeddings,
+        persist_directory=VECTOR_DIR
+    )
+    db.persist()
+    print(f"\n✅ Done! {len(chunks)} chunks from {len(docs)} pages ingested.\n")
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+### `agent.py`
+
+```python
+import os
+from colorama import Fore, Style, init
+from langchain_ollama import ChatOllama, OllamaEmbeddings
+from langchain_community.vectorstores import Chroma
+from langchain.prompts import PromptTemplate
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
+
+init(autoreset=True)  # colorama
+
+VECTOR_DIR  = "./vectorstore"
+OLLAMA_URL  = "http://localhost:11434"
+EMBED_MODEL = "nomic-embed-text"
+CHAT_MODEL  = "qwen2.5-coder"   # swap to gemma3:4b if preferred
+
+PROMPT = PromptTemplate(
+    input_variables=["context", "question"],
+    template="""You are a helpful assistant. Answer ONLY using the context below.
+If the answer is not in the context, say "I don't know based on the documents."
+
+Context:
+{context}
+
+Question: {question}
+
+Answer:"""
+)
+
+def format_docs(docs):
+    parts = []
+    for d in docs:
+        source = d.metadata.get("source", "unknown")
+        page   = d.metadata.get("page", "")
+        label  = f"{source}" + (f" (page {page+1})" if page != "" else "")
+        parts.append(f"[{label}]\n{d.page_content}")
+    return "\n\n---\n\n".join(parts)
+
+def build_chain():
+    embeddings = OllamaEmbeddings(
+        model=EMBED_MODEL,
+        base_url=OLLAMA_URL
+    )
+    db = Chroma(
+        persist_directory=VECTOR_DIR,
+        embedding_function=embeddings
+    )
+    retriever = db.as_retriever(search_kwargs={"k": 5})
+
+    llm = ChatOllama(
+        model=CHAT_MODEL,
+        base_url=OLLAMA_URL,
+        num_ctx=8192,       # large enough for 5 chunks + question
+        temperature=0
+    )
+
+    chain = (
+        {
+            "context":  retriever | format_docs,
+            "question": RunnablePassthrough()
+        }
+        | PROMPT
+        | llm
+        | StrOutputParser()
+    )
+    return chain, retriever
+
+def show_sources(retriever, query):
+    docs = retriever.invoke(query)
+    seen = set()
+    sources = []
+    for d in docs:
+        src = d.metadata.get("source", "unknown")
+        pg  = d.metadata.get("page", "")
+        key = f"{src}:{pg}"
+        if key not in seen:
+            seen.add(key)
+            label = src + (f" — page {pg+1}" if pg != "" else "")
+            sources.append(label)
+    return sources
+
+def main():
+    print(Fore.CYAN + "\n🤖 Local RAG Agent (100% Offline)")
+    print(Fore.CYAN + f"   Model  : {CHAT_MODEL} via Ollama")
+    print(Fore.CYAN + f"   Embed  : {EMBED_MODEL}")
+    print(Fore.CYAN + "   Type 'quit' to exit, 'help' for commands\n")
+
+    if not os.path.exists(VECTOR_DIR):
+        print(Fore.RED + "❌ No vectorstore found. Run 'python ingest.py' first.")
+        return
+
+    print(Fore.YELLOW + "⏳ Loading vector store and model...")
+    try:
+        chain, retriever = build_chain()
+    except Exception as e:
+        print(Fore.RED + f"❌ Failed to connect to Ollama: {e}")
+        print(Fore.RED + "   Make sure 'ollama serve' is running.")
+        return
+
+    print(Fore.GREEN + "✅ Ready!\n")
+
+    history = []   # simple in-memory chat history (for display only)
+
+    while True:
+        try:
+            user_input = input(Fore.WHITE + "You: ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\n👋 Bye!")
+            break
+
+        if not user_input:
+            continue
+
+        if user_input.lower() in ("quit", "exit", "q"):
+            print("👋 Bye!")
+            break
+
+        if user_input.lower() == "help":
+            print(Fore.CYAN + """
+Commands:
+  quit / exit / q  → exit
+  help             → show this
+  sources <query>  → show which doc chunks match a query
+  clear            → clear screen
+Just type any question to query your documents.
+""")
+            continue
+
+        if user_input.lower() == "clear":
+            os.system("cls" if os.name == "nt" else "clear")
+            continue
+
+        if user_input.lower().startswith("sources "):
+            q = user_input[8:].strip()
+            srcs = show_sources(retriever, q)
+            print(Fore.MAGENTA + "📄 Matching sources:")
+            for s in srcs:
+                print(Fore.MAGENTA + f"   • {s}")
+            print()
+            continue
+
+        # --- RAG query ---
+        print(Fore.YELLOW + "🔍 Searching docs + thinking...\n")
+        try:
+            answer = chain.invoke(user_input)
+            sources = show_sources(retriever, user_input)
+
+            print(Fore.GREEN + "Assistant: " + Style.RESET_ALL + answer)
+            print()
+            print(Fore.MAGENTA + "📄 Sources used:")
+            for s in sources:
+                print(Fore.MAGENTA + f"   • {s}")
+            print()
+
+            history.append({"q": user_input, "a": answer})
+
+        except Exception as e:
+            print(Fore.RED + f"❌ Error: {e}\n")
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+### Run it — 3 commands
+
+```bash
+# Terminal 1 — start Ollama
+ollama serve
+
+# Terminal 2 — ingest your docs (once, or when docs change)
+python ingest.py
+
+# Terminal 2 — start chatting
+python agent.py
+```
+
+---
+
+### What it looks like
+
+```
+🤖 Local RAG Agent (100% Offline)
+   Model  : qwen2.5-coder via Ollama
+   Embed  : nomic-embed-text
+
+You: what does the deployment guide say about firewall rules?
+
+🔍 Searching docs + thinking...
